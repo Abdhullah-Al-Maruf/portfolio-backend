@@ -166,6 +166,55 @@ const RESOURCE_CONFIG = {
       return doc;
     },
   },
+  blogs: {
+    collection: "blogs",
+    sanitize(body = {}, { partial = false } = {}) {
+      const doc = {};
+      if (!partial || body.title !== undefined) {
+        doc.title = String(body.title || "").trim();
+      }
+      if (!partial || body.slug !== undefined || body.title !== undefined) {
+        const rawSlug = String(body.slug || body.title || "")
+          .toLowerCase()
+          .trim()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "");
+        if (rawSlug) doc.slug = rawSlug;
+      }
+      if (!partial || body.excerpt !== undefined) {
+        doc.excerpt = String(body.excerpt || "").trim();
+      }
+      if (!partial || body.content !== undefined) {
+        doc.content = String(body.content || "").trim();
+        const words = doc.content.split(/\s+/).filter(Boolean).length;
+        doc.readTime = `${Math.max(1, Math.ceil(words / 200))} min read`;
+      }
+      if (!partial || body.coverImage !== undefined) {
+        doc.coverImage = String(body.coverImage || "").trim();
+      }
+      if (!partial || body.tags !== undefined) {
+        doc.tags = Array.isArray(body.tags)
+          ? body.tags.map((t) => String(t).trim()).filter(Boolean)
+          : String(body.tags || "")
+              .split(",")
+              .map((t) => t.trim())
+              .filter(Boolean);
+      }
+      if (!partial || body.published !== undefined) {
+        doc.published = body.published === undefined ? true : Boolean(body.published);
+      }
+      if (!partial && !doc.title) {
+        throw new Error("Blog title is required.");
+      }
+      if (!partial && !doc.content) {
+        throw new Error("Blog content is required.");
+      }
+      if (!partial && !doc.slug) {
+        doc.slug = `post-${Date.now()}`;
+      }
+      return doc;
+    },
+  },
 };
 
 function sanitizeProfile(body = {}) {
@@ -265,13 +314,14 @@ app.get("/api/health", async (_req, res) => {
 app.get("/api/portfolio", async (_req, res) => {
   try {
     const database = await connectDb();
-    const [projects, experiences, educations, skills, profile, resumeMeta] = await Promise.all([
+    const [projects, experiences, educations, skills, profile, resumeMeta, blogs] = await Promise.all([
       database.collection("projects").find().sort({ order: 1, createdAt: 1 }).toArray(),
       database.collection("experiences").find().sort({ order: 1, createdAt: 1 }).toArray(),
       database.collection("educations").find().sort({ order: 1, createdAt: 1 }).toArray(),
       database.collection("skills").find().sort({ order: 1, createdAt: 1 }).toArray(),
       database.collection("profile").findOne({ _id: "main" }),
       database.collection("resumes").findOne({ _id: "main" }, { projection: { data: 0 } }),
+      database.collection("blogs").find({}, { projection: { content: 0 } }).sort({ createdAt: -1 }).toArray(),
     ]);
 
     res.json({
@@ -280,6 +330,7 @@ app.get("/api/portfolio", async (_req, res) => {
       educations: educations.map(serializeDoc),
       skills: skills.map(serializeDoc),
       profile: serializeDoc(profile),
+      blogs: blogs.map(serializeDoc),
       resume: resumeMeta
         ? {
             fileName: resumeMeta.fileName || "resume.pdf",
@@ -504,7 +555,28 @@ app.delete("/api/resume", requireAdmin, async (_req, res) => {
   }
 });
 
-// ── Resource CRUD Routes (projects, experiences, educations, skills) ─────────
+// ── Single Blog Post by Slug ─────────────────────────────────────────────────
+
+app.get("/api/blog/:slug", async (req, res) => {
+  try {
+    const database = await connectDb();
+    const slug = String(req.params.slug || "").trim().toLowerCase();
+    const post = await database
+      .collection("blogs")
+      .findOne({ slug, published: true });
+
+    if (!post) {
+      return res.status(404).json({ error: "Blog post not found." });
+    }
+
+    return res.json(serializeDoc(post));
+  } catch (error) {
+    console.error(`GET /api/blog/${req.params.slug} error:`, error);
+    return res.status(500).json({ error: "Failed to load blog post." });
+  }
+});
+
+// ── Resource CRUD Routes (projects, experiences, educations, skills, blogs) ──
 
 function getResourceConfig(req, res) {
   const config = RESOURCE_CONFIG[req.params.resource];
@@ -521,10 +593,15 @@ app.get("/api/:resource", async (req, res) => {
 
   try {
     const database = await connectDb();
+    const isBlogs = req.params.resource === "blogs";
+    const filter =
+      isBlogs && req.query.published === "true" ? { published: true } : {};
+    const sort = isBlogs ? { createdAt: -1 } : { order: 1, createdAt: 1 };
+
     const items = await database
       .collection(config.collection)
-      .find()
-      .sort({ order: 1, createdAt: 1 })
+      .find(filter)
+      .sort(sort)
       .toArray();
     res.json(items.map(serializeDoc));
   } catch (error) {
@@ -544,7 +621,14 @@ app.post("/api/:resource", requireAdmin, async (req, res) => {
     doc.createdAt = now;
     doc.updatedAt = now;
 
-    if (req.body.order === undefined) {
+    if (req.params.resource === "blogs" && doc.slug) {
+      const existing = await database
+        .collection("blogs")
+        .findOne({ slug: doc.slug });
+      if (existing) {
+        doc.slug = `${doc.slug}-${Date.now().toString().slice(-4)}`;
+      }
+    } else if (req.body.order === undefined) {
       doc.order = await database.collection(config.collection).countDocuments();
     }
 
