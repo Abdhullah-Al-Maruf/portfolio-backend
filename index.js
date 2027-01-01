@@ -22,13 +22,13 @@ const FRONTEND_URL = (
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL?.trim().toLowerCase() || "";
 const IMAGE_BB_API_KEY = process.env.IMAGE_BB_API_KEY?.trim() || "";
 
-if (!MONGODB_URI) {
-  console.error("Missing MONGODB_URI in .env");
-  process.exit(1);
-}
-
 const allowedOrigins = Array.from(
-  new Set([FRONTEND_URL, BETTER_AUTH_URL].filter(Boolean))
+  new Set(
+    [FRONTEND_URL, BETTER_AUTH_URL]
+      .flatMap((val) => String(val || "").split(","))
+      .map((origin) => origin.trim().replace(/\/+$/, ""))
+      .filter(Boolean)
+  )
 );
 
 app.use(
@@ -48,16 +48,28 @@ app.use(
 
 app.use(express.json({ limit: "10mb" }));
 
-const client = new MongoClient(MONGODB_URI);
-let db;
+const globalForMongo = globalThis;
 
 async function connectDb() {
-  if (!db) {
-    await client.connect();
-    db = MONGODB_DB_NAME ? client.db(MONGODB_DB_NAME) : client.db();
-    console.log(`Connected to MongoDB database: ${db.databaseName}`);
+  if (!MONGODB_URI) {
+    throw new Error("Missing MONGODB_URI environment variable.");
   }
-  return db;
+
+  if (!globalForMongo._backendMongoClient) {
+    globalForMongo._backendMongoClient = new MongoClient(MONGODB_URI);
+  }
+
+  if (!globalForMongo._backendMongoDb) {
+    await globalForMongo._backendMongoClient.connect();
+    globalForMongo._backendMongoDb = MONGODB_DB_NAME
+      ? globalForMongo._backendMongoClient.db(MONGODB_DB_NAME)
+      : globalForMongo._backendMongoClient.db();
+    console.log(
+      `Connected to MongoDB database: ${globalForMongo._backendMongoDb.databaseName}`
+    );
+  }
+
+  return globalForMongo._backendMongoDb;
 }
 
 const RESOURCE_CONFIG = {
@@ -236,6 +248,10 @@ async function requireAdmin(req, res, next) {
 
 // ── Health & Combined Read Endpoints ─────────────────────────────────────────
 
+app.get("/", (_req, res) => {
+  res.json({ ok: true, service: "portfolio-backend" });
+});
+
 app.get("/api/health", async (_req, res) => {
   try {
     const database = await connectDb();
@@ -249,12 +265,13 @@ app.get("/api/health", async (_req, res) => {
 app.get("/api/portfolio", async (_req, res) => {
   try {
     const database = await connectDb();
-    const [projects, experiences, educations, skills, profile] = await Promise.all([
+    const [projects, experiences, educations, skills, profile, resumeMeta] = await Promise.all([
       database.collection("projects").find().sort({ order: 1, createdAt: 1 }).toArray(),
       database.collection("experiences").find().sort({ order: 1, createdAt: 1 }).toArray(),
       database.collection("educations").find().sort({ order: 1, createdAt: 1 }).toArray(),
       database.collection("skills").find().sort({ order: 1, createdAt: 1 }).toArray(),
       database.collection("profile").findOne({ _id: "main" }),
+      database.collection("resumes").findOne({ _id: "main" }, { projection: { data: 0 } }),
     ]);
 
     res.json({
@@ -263,6 +280,13 @@ app.get("/api/portfolio", async (_req, res) => {
       educations: educations.map(serializeDoc),
       skills: skills.map(serializeDoc),
       profile: serializeDoc(profile),
+      resume: resumeMeta
+        ? {
+            fileName: resumeMeta.fileName || "resume.pdf",
+            size: resumeMeta.size || 0,
+            updatedAt: resumeMeta.updatedAt || null,
+          }
+        : null,
     });
   } catch (error) {
     console.error("GET /api/portfolio error:", error);
@@ -349,6 +373,134 @@ app.post("/api/upload", requireAdmin, async (req, res) => {
   } catch (error) {
     console.error("POST /api/upload error:", error);
     return res.status(500).json({ error: "Failed to upload image." });
+  }
+});
+
+// ── Resume PDF Routes (stored in MongoDB) ────────────────────────────────────
+
+app.get("/api/resume/meta", async (_req, res) => {
+  try {
+    const database = await connectDb();
+    const doc = await database
+      .collection("resumes")
+      .findOne({ _id: "main" }, { projection: { data: 0 } });
+
+    if (!doc) {
+      return res.json({ exists: false });
+    }
+
+    return res.json({
+      exists: true,
+      fileName: doc.fileName || "resume.pdf",
+      size: doc.size || 0,
+      updatedAt: doc.updatedAt || null,
+    });
+  } catch (error) {
+    console.error("GET /api/resume/meta error:", error);
+    return res.status(500).json({ error: "Failed to load resume metadata." });
+  }
+});
+
+app.get("/api/resume", async (req, res) => {
+  try {
+    const database = await connectDb();
+    const doc = await database.collection("resumes").findOne({ _id: "main" });
+
+    if (!doc || !doc.data) {
+      return res.status(404).json({ error: "No resume uploaded yet." });
+    }
+
+    const pdfBuffer = Buffer.isBuffer(doc.data)
+      ? doc.data
+      : Buffer.from(doc.data.buffer || doc.data);
+
+    const safeName = String(doc.fileName || "resume.pdf").replace(/["\r\n]/g, "");
+    const disposition = req.query.download === "1" ? "attachment" : "inline";
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `${disposition}; filename="${safeName}"`
+    );
+    res.setHeader("Cache-Control", "no-store");
+    return res.send(pdfBuffer);
+  } catch (error) {
+    console.error("GET /api/resume error:", error);
+    return res.status(500).json({ error: "Failed to serve resume PDF." });
+  }
+});
+
+app.post("/api/resume", requireAdmin, async (req, res) => {
+  try {
+    const rawData = String(req.body?.fileData || "").trim();
+    if (!rawData) {
+      return res.status(400).json({ error: "PDF file data is required." });
+    }
+
+    const base64 = rawData.includes("base64,")
+      ? rawData.split("base64,")[1]
+      : rawData;
+    const pdfBuffer = Buffer.from(base64, "base64");
+
+    if (pdfBuffer.length === 0) {
+      return res.status(400).json({ error: "Uploaded file is empty." });
+    }
+
+    // Keep under 3.2 MB raw so base64 JSON stays safely under Vercel's 4.5 MB limit
+    if (pdfBuffer.length > 3.2 * 1024 * 1024) {
+      return res.status(413).json({
+        error: "PDF must be 3 MB or smaller.",
+      });
+    }
+
+    if (pdfBuffer.subarray(0, 4).toString("ascii") !== "%PDF") {
+      return res.status(400).json({
+        error: "Invalid file. Please upload a valid PDF document.",
+      });
+    }
+
+    const rawName = String(req.body?.fileName || "resume.pdf").trim();
+    const fileName = rawName.toLowerCase().endsWith(".pdf")
+      ? rawName
+      : `${rawName}.pdf`;
+    const updatedAt = new Date();
+
+    const database = await connectDb();
+    await database.collection("resumes").updateOne(
+      { _id: "main" },
+      {
+        $set: {
+          fileName,
+          contentType: "application/pdf",
+          size: pdfBuffer.length,
+          data: pdfBuffer,
+          updatedAt,
+        },
+      },
+      { upsert: true }
+    );
+
+    return res.status(201).json({
+      ok: true,
+      exists: true,
+      fileName,
+      size: pdfBuffer.length,
+      updatedAt,
+    });
+  } catch (error) {
+    console.error("POST /api/resume error:", error);
+    return res.status(500).json({ error: "Failed to save resume PDF." });
+  }
+});
+
+app.delete("/api/resume", requireAdmin, async (_req, res) => {
+  try {
+    const database = await connectDb();
+    await database.collection("resumes").deleteOne({ _id: "main" });
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error("DELETE /api/resume error:", error);
+    return res.status(500).json({ error: "Failed to delete resume." });
   }
 });
 
@@ -471,14 +623,19 @@ app.use((err, _req, res, _next) => {
   return res.status(500).json({ error: "Internal server error." });
 });
 
-connectDb()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`Express backend running at http://localhost:${PORT}`);
-      console.log(`Verifying sessions against ${BETTER_AUTH_URL}`);
+// Only start a persistent listener outside Vercel serverless runtime
+if (!process.env.VERCEL) {
+  connectDb()
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`Express backend running at http://localhost:${PORT}`);
+        console.log(`Verifying sessions against ${BETTER_AUTH_URL}`);
+      });
+    })
+    .catch((error) => {
+      console.error("Failed to connect to MongoDB on startup:", error);
+      process.exit(1);
     });
-  })
-  .catch((error) => {
-    console.error("Failed to connect to MongoDB on startup:", error);
-    process.exit(1);
-  });
+}
+
+module.exports = app;
